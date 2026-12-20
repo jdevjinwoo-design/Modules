@@ -1,0 +1,543 @@
+"""네이버 카페 검색 결과와 게시글 본문을 내 로그인 세션으로 가져오는 모듈.
+
+사용 예:
+    from naver_cafe import NaverCafeClient, load_cookies
+
+    client = NaverCafeClient(load_cookies())
+    items = client.search_all(26898423, "관리", max_pages=2)
+    client.save_json(items, "search.json")
+
+    detail = client.get_article(items[0]["cafeId"], items[0]["articleId"], art=items[0]["art"])
+    print(detail["text"])
+
+CLI 사용법은 README.md를 보세요.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Iterable
+
+import requests
+
+SEARCH_URL = "https://apis.cafe.naver.com/search/v2/cafes/{cafe_id}/search/articles"
+ARTICLE_URL = "https://article.cafe.naver.com/gw/v4/cafes/{cafe_id}/articles/{article_id}"
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+)
+
+KST = timezone(timedelta(hours=9))
+
+# 로그인 판정에 쓰는 쿠키. 이 두 개가 없으면 비로그인 상태로 요청이 나갑니다.
+LOGIN_COOKIES = ("NID_AUT", "NID_SES")
+
+
+# ---------------------------------------------------------------------------
+# 쿠키 불러오기
+# ---------------------------------------------------------------------------
+
+class CookieLoadError(RuntimeError):
+    pass
+
+
+def parse_cookie_text(text: str) -> dict[str, str]:
+    """개발자 도구에서 복사한 쿠키 문자열을 dict로 바꿉니다.
+
+    두 형식을 모두 받습니다.
+      - 한 줄짜리 헤더 값:  "NID_AUT=...; NID_SES=...; NNB=..."
+      - HTTP/2 요청에서 복사한 여러 줄:  "cookie: NID_AUT=..." (줄마다 하나)
+    """
+    cookies: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("cookie:"):
+            line = line[len("cookie:"):].strip()
+        for part in line.split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            name, value = part.split("=", 1)
+            cookies[name.strip()] = value.strip()
+    return cookies
+
+
+def _load_from_chrome() -> dict[str, str]:
+    """크롬 프로필에서 .naver.com 쿠키를 직접 읽습니다.
+
+    rookiepy를 먼저 쓰고, 없으면 browser_cookie3을 씁니다.
+    Windows용 크롬 127 이상은 쿠키를 App-Bound Encryption으로 암호화하기 때문에
+    두 라이브러리 모두 복호화에 실패할 수 있습니다. 그때는 쿠키 파일 방식을 쓰세요.
+    """
+    errors: list[str] = []
+
+    try:
+        import rookiepy  # type: ignore
+
+        raw = rookiepy.chrome(["naver.com"])
+        cookies = {c["name"]: c["value"] for c in raw if c.get("value")}
+        if cookies:
+            return cookies
+        errors.append("rookiepy: 쿠키를 하나도 읽지 못했습니다")
+    except ImportError:
+        errors.append("rookiepy: 설치되어 있지 않습니다")
+    except Exception as exc:  # 라이브러리마다 예외 종류가 다릅니다
+        errors.append(f"rookiepy: {exc}")
+
+    try:
+        import browser_cookie3  # type: ignore
+
+        jar = browser_cookie3.chrome(domain_name="naver.com")
+        cookies = {c.name: c.value for c in jar if c.value}
+        if cookies:
+            return cookies
+        errors.append("browser_cookie3: 쿠키를 하나도 읽지 못했습니다")
+    except ImportError:
+        errors.append("browser_cookie3: 설치되어 있지 않습니다")
+    except Exception as exc:
+        errors.append(f"browser_cookie3: {exc}")
+
+    raise CookieLoadError("크롬에서 쿠키를 읽지 못했습니다.\n  " + "\n  ".join(errors))
+
+
+def load_cookies(source: str = "auto", cookie_file: str | os.PathLike | None = None) -> dict[str, str]:
+    """네이버 쿠키를 불러옵니다.
+
+    source:
+      "chrome" - 크롬 프로필에서 읽습니다.
+      "file"   - cookie_file(기본값 cookie.txt)에서 읽습니다.
+      "env"    - 환경변수 NAVER_COOKIE에서 읽습니다.
+      "auto"   - env → file → chrome 순서로 시도합니다.
+    """
+    cookie_path = Path(cookie_file) if cookie_file else Path(__file__).with_name("cookie.txt")
+
+    def from_env() -> dict[str, str]:
+        value = os.environ.get("NAVER_COOKIE", "")
+        if not value:
+            raise CookieLoadError("환경변수 NAVER_COOKIE가 비어 있습니다")
+        return parse_cookie_text(value)
+
+    def from_file() -> dict[str, str]:
+        if not cookie_path.exists():
+            raise CookieLoadError(f"쿠키 파일이 없습니다: {cookie_path}")
+        return parse_cookie_text(cookie_path.read_text(encoding="utf-8"))
+
+    loaders = {"env": [from_env], "file": [from_file], "chrome": [_load_from_chrome]}
+    loaders["auto"] = [from_env, from_file, _load_from_chrome]
+    if source not in loaders:
+        raise ValueError(f"알 수 없는 source: {source}")
+
+    errors: list[str] = []
+    for loader in loaders[source]:
+        try:
+            cookies = loader()
+        except CookieLoadError as exc:
+            errors.append(str(exc))
+            continue
+        missing = [name for name in LOGIN_COOKIES if name not in cookies]
+        if missing:
+            print(f"[경고] 로그인 쿠키 {', '.join(missing)}가 없습니다. 비로그인 상태로 요청합니다.",
+                  file=sys.stderr)
+        return cookies
+
+    raise CookieLoadError("쿠키를 불러오지 못했습니다.\n" + "\n".join(errors))
+
+
+# ---------------------------------------------------------------------------
+# HTML → 텍스트
+# ---------------------------------------------------------------------------
+
+class _SmartEditorTextParser(HTMLParser):
+    """스마트에디터 ONE 본문에서 문단 텍스트와 링크를 뽑습니다."""
+
+    BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"}
+    SKIP_TAGS = {"script", "style"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+        self.links: list[str] = []
+        self.images: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+        elif tag == "a" and attr.get("href"):
+            self.links.append(attr["href"])
+        elif tag == "img":
+            src = attr.get("data-lazy-src") or attr.get("src")
+            if src:
+                self.images.append(src)
+        if tag in self.BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SKIP_TAGS and self._skip_depth:
+            self._skip_depth -= 1
+        if tag in self.BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in raw.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+
+def html_to_text(content_html: str) -> tuple[str, list[str], list[str]]:
+    """본문 HTML을 (텍스트, 링크 목록, 이미지 목록)으로 바꿉니다."""
+    parser = _SmartEditorTextParser()
+    parser.feed(content_html or "")
+    parser.close()
+    return parser.text(), _dedupe(parser.links), _dedupe(parser.images)
+
+
+def strip_tags(value: str) -> str:
+    """검색 결과의 <b> 강조 태그를 지우고 HTML 엔티티를 풉니다."""
+    return html.unescape(re.sub(r"<[^>]+>", "", value or ""))
+
+
+def _dedupe(values: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(values))
+
+
+def _ms_to_kst(ms: int | None) -> str | None:
+    if not ms:
+        return None
+    return datetime.fromtimestamp(ms / 1000, KST).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# 클라이언트
+# ---------------------------------------------------------------------------
+
+class NaverCafeError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None, body: Any = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+class NaverCafeClient:
+    """내 로그인 쿠키로 카페 검색 API와 게시글 API를 호출합니다."""
+
+    def __init__(
+        self,
+        cookies: dict[str, str],
+        *,
+        delay: float = 1.0,
+        timeout: float = 15.0,
+        user_agent: str = DEFAULT_USER_AGENT,
+    ) -> None:
+        self.delay = delay
+        self.timeout = timeout
+        self._last_request = 0.0
+        self.session = requests.Session()
+        for name, value in cookies.items():
+            self.session.cookies.set(name, value, domain=".naver.com", path="/")
+        self.session.headers.update({
+            "user-agent": user_agent,
+            "accept": "application/json, text/plain, */*",
+            "accept-language": "ko,ko-KR;q=0.9,en-US;q=0.8,en;q=0.7",
+            "origin": "https://cafe.naver.com",
+            "x-cafe-product": "pc",
+        })
+
+    # -- 내부 -----------------------------------------------------------------
+
+    def _get(self, url: str, params: dict[str, Any], referer: str) -> dict[str, Any]:
+        # 서버에 부담을 주지 않도록 요청 사이에 간격을 둡니다.
+        wait = self.delay - (time.monotonic() - self._last_request)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            resp = self.session.get(url, params=params, headers={"referer": referer}, timeout=self.timeout)
+        finally:
+            self._last_request = time.monotonic()
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = resp.text[:500]
+
+        if resp.status_code != 200:
+            raise NaverCafeError(f"HTTP {resp.status_code}: {url}", resp.status_code, body)
+        if not isinstance(body, dict) or "result" not in body:
+            raise NaverCafeError(f"예상과 다른 응답입니다: {url}", resp.status_code, body)
+        return body["result"]
+
+    # -- 검색 -----------------------------------------------------------------
+
+    def search_articles_raw(
+        self,
+        cafe_id: int,
+        query: str,
+        *,
+        page: int = 1,
+        per_page: int = 15,
+        menu_id: int = 0,
+    ) -> dict[str, Any]:
+        """검색 API 응답의 result를 그대로 돌려줍니다."""
+        params = {
+            "query": query,
+            "perPage": per_page,
+            "page": page,
+            "menuId": menu_id,
+            "views": "MEMBER_LEVEL,COUNT,SALE_INFO,CAFE_MENU",
+        }
+        referer = (
+            f"https://cafe.naver.com/f-e/cafes/{cafe_id}/menus/{menu_id}"
+            f"?q={requests.utils.quote(query)}&t={int(time.time() * 1000)}"
+        )
+        return self._get(SEARCH_URL.format(cafe_id=cafe_id), params, referer)
+
+    def search_articles(self, cafe_id: int, query: str, **kwargs: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """검색 결과 한 페이지를 (정리된 글 목록, pageInfo)로 돌려줍니다."""
+        result = self.search_articles_raw(cafe_id, query, **kwargs)
+        items = [
+            simplify_search_item(entry["item"])
+            for entry in result.get("articleList", [])
+            if entry.get("type") == "ARTICLE" and "item" in entry
+        ]
+        return items, result.get("pageInfo", {})
+
+    def search_all(
+        self,
+        cafe_id: int,
+        query: str,
+        *,
+        max_pages: int = 1,
+        per_page: int = 15,
+        menu_id: int = 0,
+    ) -> list[dict[str, Any]]:
+        """여러 페이지를 차례로 가져와 하나의 목록으로 합칩니다."""
+        collected: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            items, page_info = self.search_articles(
+                cafe_id, query, page=page, per_page=per_page, menu_id=menu_id
+            )
+            collected.extend(items)
+            total = page_info.get("totalArticleCount", 0)
+            if not items or page * per_page >= total:
+                break
+        return collected
+
+    # -- 게시글 -----------------------------------------------------------------
+
+    def get_article_raw(self, cafe_id: int, article_id: int, *, art: str | None = None, query: str = "") -> dict[str, Any]:
+        """게시글 API 응답의 result를 그대로 돌려줍니다.
+
+        art는 검색 결과의 각 글에 붙어 오는 토큰입니다. 없어도 요청은 보내지만,
+        서버가 검색 경유 요청이 아니라고 보고 다르게 응답할 수 있습니다.
+        """
+        params: dict[str, Any] = {"query": query, "useCafeId": "true", "requestFrom": "A"}
+        if art:
+            params["art"] = art
+        referer = f"https://cafe.naver.com/ca-fe/cafes/{cafe_id}/articles/{article_id}"
+        return self._get(ARTICLE_URL.format(cafe_id=cafe_id, article_id=article_id), params, referer)
+
+    def get_article(self, cafe_id: int, article_id: int, *, art: str | None = None, query: str = "") -> dict[str, Any]:
+        """게시글 하나를 정리된 dict로 돌려줍니다. 본문은 text 필드에 텍스트로 들어갑니다."""
+        return simplify_article(self.get_article_raw(cafe_id, article_id, art=art, query=query))
+
+    def get_articles(self, search_items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        """검색 결과 목록의 글을 모두 상세 조회합니다. 실패한 글은 error 필드에 이유를 적습니다."""
+        details: list[dict[str, Any]] = []
+        for item in search_items:
+            try:
+                details.append(self.get_article(item["cafeId"], item["articleId"], art=item.get("art")))
+            except NaverCafeError as exc:
+                details.append({
+                    "cafeId": item["cafeId"],
+                    "articleId": item["articleId"],
+                    "error": str(exc),
+                    "status": exc.status,
+                })
+        return details
+
+    # -- 저장 -----------------------------------------------------------------
+
+    @staticmethod
+    def save_json(data: Any, path: str | os.PathLike) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
+
+
+# ---------------------------------------------------------------------------
+# 응답 정리
+# ---------------------------------------------------------------------------
+
+def simplify_search_item(item: dict[str, Any]) -> dict[str, Any]:
+    writer = item.get("writerInfo", {})
+    return {
+        "cafeId": item.get("cafeId"),
+        "menuId": item.get("menuId"),
+        "articleId": item.get("articleId"),
+        "subject": strip_tags(item.get("subject", "")),
+        "summary": strip_tags(item.get("summary", "")),
+        "addDate": item.get("addDate"),
+        "readCount": item.get("readCount"),
+        "commentCount": item.get("commentCount"),
+        "likeCount": item.get("likeCount"),
+        "imageAttachCount": item.get("imageAttachCount"),
+        "cafeMenuReadLevel": item.get("cafeMenuReadLevel"),
+        "writer": {
+            "nickname": writer.get("nickname"),
+            "memberKey": writer.get("memberKey"),
+            "memberLevel": writer.get("memberLevel"),
+            "memberLevelName": writer.get("memberLevelName"),
+            "staff": writer.get("staff"),
+            "manager": writer.get("manager"),
+        },
+        "url": f"https://cafe.naver.com/ca-fe/cafes/{item.get('cafeId')}/articles/{item.get('articleId')}",
+        "art": item.get("art"),
+    }
+
+
+def simplify_article(result: dict[str, Any]) -> dict[str, Any]:
+    article = result.get("article", {})
+    writer = article.get("writer", {})
+    menu = article.get("menu", {})
+    text, links, images = html_to_text(article.get("contentHtml", ""))
+
+    comments = [
+        {
+            "id": c.get("id"),
+            "nickname": (c.get("writer") or {}).get("nick"),
+            "content": c.get("content"),
+            "updateDate": _ms_to_kst(c.get("updateDate")),
+        }
+        for c in (result.get("comments") or {}).get("items", [])
+    ]
+
+    return {
+        "cafeId": result.get("cafeId"),
+        "articleId": article.get("id"),
+        "menu": {"id": menu.get("id"), "name": menu.get("name")},
+        "subject": article.get("subject"),
+        "writeDate": _ms_to_kst(article.get("writeDate")),
+        "readCount": article.get("readCount"),
+        "commentCount": article.get("commentCount"),
+        "writer": {
+            "nickname": writer.get("nick"),
+            "memberKey": writer.get("memberKey"),
+            "memberLevel": writer.get("memberLevel"),
+            "memberLevelName": writer.get("memberLevelName"),
+            "currentPopularMember": writer.get("currentPopularMember"),
+        },
+        "text": text,
+        "links": links,
+        "images": images,
+        "tags": result.get("tags", []),
+        "comments": comments,
+        "url": f"https://cafe.naver.com/ca-fe/cafes/{result.get('cafeId')}/articles/{article.get('id')}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _build_client(args: argparse.Namespace) -> NaverCafeClient:
+    cookies = load_cookies(args.cookie_source, args.cookie_file)
+    return NaverCafeClient(cookies, delay=args.delay)
+
+
+def _cmd_search(args: argparse.Namespace) -> None:
+    client = _build_client(args)
+    items = client.search_all(args.cafe_id, args.query, max_pages=args.pages, per_page=args.per_page,
+                              menu_id=args.menu_id)
+    out = client.save_json(items, args.out)
+    print(f"검색 결과 {len(items)}건을 저장했습니다: {out}")
+    for i, item in enumerate(items):
+        print(f"[{i:>3}] {item['articleId']}  {item['addDate']}  {item['subject']}  - {item['writer']['nickname']}")
+
+    if args.with_detail:
+        details = client.get_articles(items)
+        detail_out = client.save_json(details, args.detail_out)
+        print(f"게시글 {len(details)}건의 본문을 저장했습니다: {detail_out}")
+
+
+def _cmd_article(args: argparse.Namespace) -> None:
+    cafe_id, article_id, art = args.cafe_id, args.article_id, args.art
+
+    if args.from_search:
+        items = json.loads(Path(args.from_search).read_text(encoding="utf-8"))
+        if args.index is not None:
+            item = items[args.index]
+        else:
+            item = next((x for x in items if x["articleId"] == article_id), None)
+            if item is None:
+                raise SystemExit(f"{args.from_search}에 articleId {article_id}가 없습니다")
+        cafe_id, article_id, art = item["cafeId"], item["articleId"], item.get("art")
+
+    if cafe_id is None or article_id is None:
+        raise SystemExit("--cafe-id와 --article-id를 주거나, --from-search와 --index를 주세요")
+
+    client = _build_client(args)
+    detail = client.get_article(cafe_id, article_id, art=art)
+    if args.out:
+        print(f"저장했습니다: {client.save_json(detail, args.out)}")
+    else:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="네이버 카페 검색·게시글 조회 (내 로그인 세션 사용)")
+    parser.add_argument("--cookie-source", choices=["auto", "chrome", "file", "env"], default="auto",
+                        help="쿠키를 어디서 읽을지 고릅니다 (기본값 auto: env → file → chrome)")
+    parser.add_argument("--cookie-file", help="쿠키 파일 경로 (기본값: 이 스크립트 옆의 cookie.txt)")
+    parser.add_argument("--delay", type=float, default=1.0, help="요청 사이 최소 간격(초), 기본값 1.0")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_search = sub.add_parser("search", help="카페 안에서 검색하고 결과를 JSON으로 저장합니다")
+    p_search.add_argument("cafe_id", type=int)
+    p_search.add_argument("query")
+    p_search.add_argument("--pages", type=int, default=1, help="가져올 페이지 수 (기본값 1)")
+    p_search.add_argument("--per-page", type=int, default=15)
+    p_search.add_argument("--menu-id", type=int, default=0, help="게시판 ID, 0이면 전체 (기본값 0)")
+    p_search.add_argument("--out", default="search.json")
+    p_search.add_argument("--with-detail", action="store_true", help="검색된 글의 본문도 모두 가져옵니다")
+    p_search.add_argument("--detail-out", default="articles.json")
+    p_search.set_defaults(func=_cmd_search)
+
+    p_article = sub.add_parser("article", help="게시글 하나의 본문을 가져옵니다")
+    p_article.add_argument("--cafe-id", type=int)
+    p_article.add_argument("--article-id", type=int)
+    p_article.add_argument("--art", help="검색 결과에서 받은 art 토큰")
+    p_article.add_argument("--from-search", help="search 명령이 저장한 JSON 파일")
+    p_article.add_argument("--index", type=int, help="--from-search 파일 안에서 몇 번째 글인지 (0부터)")
+    p_article.add_argument("--out", help="저장할 파일. 생략하면 화면에 출력합니다")
+    p_article.set_defaults(func=_cmd_article)
+
+    args = parser.parse_args(argv)
+    try:
+        args.func(args)
+    except CookieLoadError as exc:
+        raise SystemExit(f"[쿠키 오류] {exc}")
+    except NaverCafeError as exc:
+        detail = json.dumps(exc.body, ensure_ascii=False)[:500] if exc.body is not None else ""
+        raise SystemExit(f"[요청 오류] {exc}\n{detail}")
+
+
+if __name__ == "__main__":
+    main()
