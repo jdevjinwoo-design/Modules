@@ -554,6 +554,70 @@ def _cmd_article(args: argparse.Namespace) -> None:
         print(json.dumps(detail, ensure_ascii=False, indent=2))
 
 
+def _ask(prompt: str, default: str | None = None) -> str:
+    suffix = f" [{default}]" if default else ""
+    while True:
+        value = input(f"{prompt}{suffix}: ").strip()
+        if value:
+            return value
+        if default is not None:
+            return default
+        print("  값을 입력해 주세요.")
+
+
+def _parse_cafe_id(value: str) -> int | None:
+    """카페 번호나 카페 주소(…/cafes/26898423/…)에서 카페 번호를 꺼냅니다."""
+    match = re.search(r"cafes/(\d+)", value) or re.fullmatch(r"\s*(\d+)\s*", value)
+    return int(match.group(1)) if match else None
+
+
+def _cmd_menu(args: argparse.Namespace) -> None:
+    """질문에 답하면서 검색과 본문 저장을 진행하는 대화형 모드입니다."""
+    print("=" * 60)
+    print(" 네이버 카페 글 수집 프로그램")
+    print("=" * 60)
+    client = _build_client(args)
+
+    last_cafe = ""
+    while True:
+        print()
+        cafe_id = None
+        while cafe_id is None:
+            cafe_id = _parse_cafe_id(_ask("카페 번호 또는 카페 주소", last_cafe or None))
+            if cafe_id is None:
+                print("  카페 번호를 찾지 못했습니다. 주소창의 cafes/ 뒤 숫자를 넣어 주세요.")
+        last_cafe = str(cafe_id)
+
+        query = _ask("검색어")
+        pages_text = _ask("몇 페이지까지 가져올까요? (1페이지 = 15개)", "1")
+        pages = int(pages_text) if pages_text.isdigit() and int(pages_text) > 0 else 1
+        with_detail = _ask("글 본문도 모두 저장할까요? (y/n)", "y").lower().startswith("y")
+
+        stamp = datetime.now(KST).strftime("%Y%m%d_%H%M%S")
+        safe_query = re.sub(r'[\\/:*?"<>|\s]+', "_", query)[:40]
+        out_dir = Path("결과") / f"{stamp}_{safe_query}"
+
+        print(f"\n검색 중입니다: '{query}' ({pages}페이지)")
+        items = client.search_all(cafe_id, query, max_pages=pages)
+        client.save_json(items, out_dir / "search.json")
+        print(f"글 {len(items)}개를 찾았습니다.")
+        for i, item in enumerate(items):
+            print(f"  [{i:>3}] {item['addDate'][:10]}  {item['subject']}  - {item['writer']['nickname']}")
+
+        if with_detail and items:
+            minutes = len(items) * 4 / 60 + (len(items) - 1) // max(client.batch_size or len(items), 1) * 2.5
+            print(f"\n본문을 저장합니다. 예상 소요 시간은 약 {max(minutes, 1):.0f}분입니다. 창을 닫지 마세요.")
+            details = client.get_articles(items)
+            client.save_json(details, out_dir / "articles.json")
+            failed = sum(1 for d in details if "error" in d)
+            if failed:
+                print(f"  {failed}개 글은 가져오지 못했습니다. articles.json의 error 항목을 확인하세요.")
+
+        print(f"\n저장한 폴더: {out_dir.resolve()}")
+        if not _ask("다른 검색어로 계속할까요? (y/n)", "n").lower().startswith("y"):
+            break
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="네이버 카페 검색·게시글 조회 (내 로그인 세션 사용)")
     parser.add_argument("--cookie-source", choices=["auto", "chrome", "file", "env"], default="auto",
@@ -587,9 +651,14 @@ def main(argv: list[str] | None = None) -> None:
     p_article.add_argument("--out", help="저장할 파일. 생략하면 화면에 출력합니다")
     p_article.set_defaults(func=_cmd_article)
 
+    p_menu = sub.add_parser("menu", help="질문에 답하면서 진행하는 대화형 모드 (실행하기.bat이 이 모드를 엽니다)")
+    p_menu.set_defaults(func=_cmd_menu)
+
     args = parser.parse_args(argv)
     try:
         args.func(args)
+    except KeyboardInterrupt:
+        raise SystemExit("\n중단했습니다.")
     except CookieLoadError as exc:
         raise SystemExit(f"[쿠키 오류] {exc}")
     except NaverCafeError as exc:

@@ -29,6 +29,10 @@ pip install -r requirements.txt
 
 `cookie.txt`에는 로그인 세션(`NID_AUT`, `NID_SES`)이 들어갑니다. 이 파일은 `.gitignore`에 들어 있으니 다른 사람과 공유하지 마세요.
 
+## 더블클릭으로 쓰기 (Windows)
+
+`1_설치하기.bat`으로 패키지를 설치하고, `2_실행하기.bat`을 실행하면 질문에 답하면서 진행하는 대화형 모드(`python naver_cafe.py menu`)가 열립니다. 결과는 `결과/날짜_시각_검색어/` 폴더에 저장됩니다. 비실무자용 안내는 `사용설명서.md`를 보세요.
+
 ## 명령줄 사용법
 
 검색 결과를 `search.json`으로 저장합니다.
