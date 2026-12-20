@@ -19,6 +19,7 @@ import argparse
 import html
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -218,6 +219,13 @@ def _dedupe(values: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(values))
 
 
+def _check_range(name: str, value: tuple[float, float]) -> tuple[float, float]:
+    low, high = value
+    if low < 0 or high < low:
+        raise ValueError(f"{name}는 0 이상이고 (최소, 최대) 순서여야 합니다: {value}")
+    return float(low), float(high)
+
+
 def _ms_to_kst(ms: int | None) -> str | None:
     if not ms:
         return None
@@ -242,13 +250,27 @@ class NaverCafeClient:
         self,
         cookies: dict[str, str],
         *,
-        delay: float = 1.0,
+        delay: tuple[float, float] = (2.0, 6.0),
+        batch_size: int = 30,
+        batch_pause: tuple[float, float] = (120.0, 180.0),
         timeout: float = 15.0,
         user_agent: str = DEFAULT_USER_AGENT,
+        verbose: bool = True,
     ) -> None:
-        self.delay = delay
+        """
+        delay:       요청 사이 대기 시간 범위(초). 요청마다 이 범위에서 랜덤하게 고릅니다.
+        batch_size:  게시글을 이만큼 조회할 때마다 한 번 길게 쉽니다. 0이면 쉬지 않습니다.
+        batch_pause: 묶음 사이 대기 시간 범위(초). 기본값은 2~3분입니다.
+        """
+        self.delay = _check_range("delay", delay)
+        self.batch_pause = _check_range("batch_pause", batch_pause)
+        if batch_size < 0:
+            raise ValueError("batch_size는 0 이상이어야 합니다")
+        self.batch_size = batch_size
         self.timeout = timeout
+        self.verbose = verbose
         self._last_request = 0.0
+        self._articles_in_batch = 0
         self.session = requests.Session()
         for name, value in cookies.items():
             self.session.cookies.set(name, value, domain=".naver.com", path="/")
@@ -262,11 +284,34 @@ class NaverCafeClient:
 
     # -- 내부 -----------------------------------------------------------------
 
-    def _get(self, url: str, params: dict[str, Any], referer: str) -> dict[str, Any]:
-        # 서버에 부담을 주지 않도록 요청 사이에 간격을 둡니다.
-        wait = self.delay - (time.monotonic() - self._last_request)
+    def _log(self, message: str) -> None:
+        if self.verbose:
+            print(message, file=sys.stderr, flush=True)
+
+    def _sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def _wait_between_requests(self) -> None:
+        # 요청마다 간격을 랜덤하게 정합니다. 직전 요청 이후 이미 지난 시간은 빼고 기다립니다.
+        if not self._last_request:
+            return
+        target = random.uniform(*self.delay)
+        wait = target - (time.monotonic() - self._last_request)
         if wait > 0:
-            time.sleep(wait)
+            self._sleep(wait)
+
+    def _count_article_request(self) -> None:
+        # 게시글을 batch_size개 조회했으면 다음 글을 열기 전에 길게 쉽니다.
+        if self.batch_size and self._articles_in_batch >= self.batch_size:
+            pause = random.uniform(*self.batch_pause)
+            self._log(f"[대기] 게시글 {self._articles_in_batch}개를 조회했습니다. {pause:.0f}초 쉬고 이어서 조회합니다.")
+            self._sleep(pause)
+            self._articles_in_batch = 0
+            self._last_request = time.monotonic()
+        self._articles_in_batch += 1
+
+    def _get(self, url: str, params: dict[str, Any], referer: str) -> dict[str, Any]:
+        self._wait_between_requests()
         try:
             resp = self.session.get(url, params=params, headers={"referer": referer}, timeout=self.timeout)
         finally:
@@ -351,6 +396,7 @@ class NaverCafeClient:
         if art:
             params["art"] = art
         referer = f"https://cafe.naver.com/ca-fe/cafes/{cafe_id}/articles/{article_id}"
+        self._count_article_request()
         return self._get(ARTICLE_URL.format(cafe_id=cafe_id, article_id=article_id), params, referer)
 
     def get_article(self, cafe_id: int, article_id: int, *, art: str | None = None, query: str = "") -> dict[str, Any]:
@@ -359,8 +405,10 @@ class NaverCafeClient:
 
     def get_articles(self, search_items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         """검색 결과 목록의 글을 모두 상세 조회합니다. 실패한 글은 error 필드에 이유를 적습니다."""
+        items = list(search_items)
         details: list[dict[str, Any]] = []
-        for item in search_items:
+        for index, item in enumerate(items, 1):
+            self._log(f"[조회] {index}/{len(items)}  글 {item['articleId']}")
             try:
                 details.append(self.get_article(item["cafeId"], item["articleId"], art=item.get("art")))
             except NaverCafeError as exc:
@@ -459,7 +507,12 @@ def simplify_article(result: dict[str, Any]) -> dict[str, Any]:
 
 def _build_client(args: argparse.Namespace) -> NaverCafeClient:
     cookies = load_cookies(args.cookie_source, args.cookie_file)
-    return NaverCafeClient(cookies, delay=args.delay)
+    return NaverCafeClient(
+        cookies,
+        delay=(args.delay_min, args.delay_max),
+        batch_size=args.batch_size,
+        batch_pause=(args.batch_pause_min, args.batch_pause_max),
+    )
 
 
 def _cmd_search(args: argparse.Namespace) -> None:
@@ -506,7 +559,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--cookie-source", choices=["auto", "chrome", "file", "env"], default="auto",
                         help="쿠키를 어디서 읽을지 고릅니다 (기본값 auto: env → file → chrome)")
     parser.add_argument("--cookie-file", help="쿠키 파일 경로 (기본값: 이 스크립트 옆의 cookie.txt)")
-    parser.add_argument("--delay", type=float, default=1.0, help="요청 사이 최소 간격(초), 기본값 1.0")
+    parser.add_argument("--delay-min", type=float, default=2.0, help="요청 사이 최소 대기(초), 기본값 2")
+    parser.add_argument("--delay-max", type=float, default=6.0, help="요청 사이 최대 대기(초), 기본값 6")
+    parser.add_argument("--batch-size", type=int, default=30,
+                        help="게시글을 이만큼 조회할 때마다 길게 쉽니다. 0이면 쉬지 않습니다 (기본값 30)")
+    parser.add_argument("--batch-pause-min", type=float, default=120.0, help="묶음 사이 최소 대기(초), 기본값 120")
+    parser.add_argument("--batch-pause-max", type=float, default=180.0, help="묶음 사이 최대 대기(초), 기본값 180")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_search = sub.add_parser("search", help="카페 안에서 검색하고 결과를 JSON으로 저장합니다")
