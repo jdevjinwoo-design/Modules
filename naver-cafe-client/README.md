@@ -4,6 +4,7 @@
 
 - 검색: `apis.cafe.naver.com/search/v2/cafes/{cafeId}/search/articles`
 - 본문: `article.cafe.naver.com/gw/v4/cafes/{cafeId}/articles/{articleId}`
+- 댓글: `article.cafe.naver.com/gw/v4/cafes/{cafeId}/articles/{articleId}/comments/pages/{page}?requestFrom=A&orderBy=asc` (`hasNext`가 false가 될 때까지 페이지를 넘깁니다)
 
 두 API 모두 네이버가 공개 문서를 내지 않은 내부 API입니다. 네이버가 API를 바꾸면 이 코드도 고쳐야 합니다.
 
@@ -108,8 +109,9 @@ client.save_json(details, "articles.json")
 | `load_cookies(source, cookie_file)` | 쿠키 dict |
 | `client.search_articles(cafe_id, query, page=, per_page=, menu_id=)` | (정리된 글 목록, pageInfo) |
 | `client.search_all(cafe_id, query, max_pages=)` | 여러 페이지를 합친 글 목록 |
-| `client.get_article(cafe_id, article_id, art=)` | 제목·작성자·본문 텍스트·링크·이미지·댓글을 담은 dict |
-| `client.get_articles(items)` | 검색 결과 전체의 본문 목록 (실패한 글은 `error`에 이유 기록) |
+| `client.get_article(cafe_id, article_id, art=, include_comments=True)` | 제목·작성자·본문 텍스트·링크·이미지·댓글을 담은 dict. 댓글이 있으면 댓글 API로 모든 페이지를 가져옵니다 |
+| `client.get_articles(items, include_comments=True)` | 검색 결과 전체의 본문 목록 (실패한 글은 `error`에 이유 기록) |
+| `client.get_comments(cafe_id, article_id)` | 글 하나의 댓글 전체 (모든 페이지) |
 | `*_raw(...)` | 정리하지 않은 API 응답의 `result` |
 
 ## 사용 시 주의

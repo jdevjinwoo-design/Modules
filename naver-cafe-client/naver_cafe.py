@@ -32,6 +32,10 @@ import requests
 
 SEARCH_URL = "https://apis.cafe.naver.com/search/v2/cafes/{cafe_id}/search/articles"
 ARTICLE_URL = "https://article.cafe.naver.com/gw/v4/cafes/{cafe_id}/articles/{article_id}"
+COMMENTS_URL = "https://article.cafe.naver.com/gw/v4/cafes/{cafe_id}/articles/{article_id}/comments/pages/{page}"
+
+# 댓글 페이지를 끝없이 넘기는 일을 막는 안전장치입니다.
+MAX_COMMENT_PAGES = 100
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -399,18 +403,60 @@ class NaverCafeClient:
         self._count_article_request()
         return self._get(ARTICLE_URL.format(cafe_id=cafe_id, article_id=article_id), params, referer)
 
-    def get_article(self, cafe_id: int, article_id: int, *, art: str | None = None, query: str = "") -> dict[str, Any]:
-        """게시글 하나를 정리된 dict로 돌려줍니다. 본문은 text 필드에 텍스트로 들어갑니다."""
-        return simplify_article(self.get_article_raw(cafe_id, article_id, art=art, query=query))
+    def get_article(
+        self,
+        cafe_id: int,
+        article_id: int,
+        *,
+        art: str | None = None,
+        query: str = "",
+        include_comments: bool = True,
+    ) -> dict[str, Any]:
+        """게시글 하나를 정리된 dict로 돌려줍니다.
 
-    def get_articles(self, search_items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        본문은 text 필드에 텍스트로 들어갑니다. include_comments가 True이고 댓글이 있으면
+        댓글 API로 모든 페이지의 댓글을 받아 comments 필드에 넣습니다.
+        """
+        detail = simplify_article(self.get_article_raw(cafe_id, article_id, art=art, query=query))
+        if include_comments and detail.get("commentCount"):
+            detail["comments"] = self.get_comments(cafe_id, article_id)
+        return detail
+
+    # -- 댓글 -----------------------------------------------------------------
+
+    def get_comments_page_raw(self, cafe_id: int, article_id: int, page: int = 1, *, order: str = "asc") -> dict[str, Any]:
+        """댓글 API 응답 한 페이지의 result를 그대로 돌려줍니다. order는 asc(등록순) 또는 desc입니다."""
+        params = {"requestFrom": "A", "orderBy": order}
+        referer = f"https://cafe.naver.com/ca-fe/cafes/{cafe_id}/articles/{article_id}"
+        url = COMMENTS_URL.format(cafe_id=cafe_id, article_id=article_id, page=page)
+        return self._get(url, params, referer)
+
+    def get_comments(self, cafe_id: int, article_id: int, *, order: str = "asc") -> list[dict[str, Any]]:
+        """글 하나의 댓글을 마지막 페이지까지 모두 가져옵니다."""
+        comments: list[dict[str, Any]] = []
+        seen: set[Any] = set()
+        for page in range(1, MAX_COMMENT_PAGES + 1):
+            result = self.get_comments_page_raw(cafe_id, article_id, page, order=order)
+            items = (result.get("comments") or {}).get("items", [])
+            for raw in items:
+                if raw.get("id") in seen:
+                    continue
+                seen.add(raw.get("id"))
+                comments.append(simplify_comment(raw))
+            if not result.get("hasNext") or not items:
+                break
+            self._log(f"        댓글 {page + 1}페이지를 이어서 가져옵니다")
+        return comments
+
+    def get_articles(self, search_items: Iterable[dict[str, Any]], *, include_comments: bool = True) -> list[dict[str, Any]]:
         """검색 결과 목록의 글을 모두 상세 조회합니다. 실패한 글은 error 필드에 이유를 적습니다."""
         items = list(search_items)
         details: list[dict[str, Any]] = []
         for index, item in enumerate(items, 1):
             self._log(f"[조회] {index}/{len(items)}  글 {item['articleId']}")
             try:
-                details.append(self.get_article(item["cafeId"], item["articleId"], art=item.get("art")))
+                details.append(self.get_article(item["cafeId"], item["articleId"], art=item.get("art"),
+                                                include_comments=include_comments))
             except NaverCafeError as exc:
                 details.append({
                     "cafeId": item["cafeId"],
@@ -461,21 +507,33 @@ def simplify_search_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def simplify_comment(c: dict[str, Any]) -> dict[str, Any]:
+    writer = c.get("writer") or {}
+    comment_id, ref_id = c.get("id"), c.get("refId")
+    return {
+        "id": comment_id,
+        # refId가 자기 id와 다르면 다른 댓글에 단 답글로 보고, 원래 댓글 id를 적습니다.
+        "replyTo": ref_id if ref_id and ref_id != comment_id else None,
+        "nickname": writer.get("nick"),
+        "memberKey": writer.get("memberKey"),
+        "memberLevel": c.get("memberLevel"),
+        "memberLevelName": c.get("memberLevelName"),
+        "content": c.get("content"),
+        "date": _ms_to_kst(c.get("updateDate")),
+        "isArticleWriter": c.get("isArticleWriter"),
+        "isDeleted": c.get("isDeleted"),
+        "bestComment": c.get("bestComment"),
+    }
+
+
 def simplify_article(result: dict[str, Any]) -> dict[str, Any]:
     article = result.get("article", {})
     writer = article.get("writer", {})
     menu = article.get("menu", {})
     text, links, images = html_to_text(article.get("contentHtml", ""))
 
-    comments = [
-        {
-            "id": c.get("id"),
-            "nickname": (c.get("writer") or {}).get("nick"),
-            "content": c.get("content"),
-            "updateDate": _ms_to_kst(c.get("updateDate")),
-        }
-        for c in (result.get("comments") or {}).get("items", [])
-    ]
+    # 본문 API에 댓글이 들어 있으면 일단 담아 둡니다. get_article()이 댓글 API 결과로 바꿉니다.
+    comments = [simplify_comment(c) for c in (result.get("comments") or {}).get("items", [])]
 
     return {
         "cafeId": result.get("cafeId"),
@@ -525,7 +583,7 @@ def _cmd_search(args: argparse.Namespace) -> None:
         print(f"[{i:>3}] {item['articleId']}  {item['addDate']}  {item['subject']}  - {item['writer']['nickname']}")
 
     if args.with_detail:
-        details = client.get_articles(items)
+        details = client.get_articles(items, include_comments=not args.no_comments)
         detail_out = client.save_json(details, args.detail_out)
         print(f"게시글 {len(details)}건의 본문을 저장했습니다: {detail_out}")
 
@@ -547,7 +605,7 @@ def _cmd_article(args: argparse.Namespace) -> None:
         raise SystemExit("--cafe-id와 --article-id를 주거나, --from-search와 --index를 주세요")
 
     client = _build_client(args)
-    detail = client.get_article(cafe_id, article_id, art=art)
+    detail = client.get_article(cafe_id, article_id, art=art, include_comments=not args.no_comments)
     if args.out:
         print(f"저장했습니다: {client.save_json(detail, args.out)}")
     else:
@@ -592,6 +650,7 @@ def _cmd_menu(args: argparse.Namespace) -> None:
         pages_text = _ask("몇 페이지까지 가져올까요? (1페이지 = 15개)", "1")
         pages = int(pages_text) if pages_text.isdigit() and int(pages_text) > 0 else 1
         with_detail = _ask("글 본문도 모두 저장할까요? (y/n)", "y").lower().startswith("y")
+        with_comments = with_detail and _ask("댓글도 함께 저장할까요? (y/n)", "y").lower().startswith("y")
 
         stamp = datetime.now(KST).strftime("%Y%m%d_%H%M%S")
         safe_query = re.sub(r'[\\/:*?"<>|\s]+', "_", query)[:40]
@@ -607,7 +666,7 @@ def _cmd_menu(args: argparse.Namespace) -> None:
         if with_detail and items:
             minutes = len(items) * 4 / 60 + (len(items) - 1) // max(client.batch_size or len(items), 1) * 2.5
             print(f"\n본문을 저장합니다. 예상 소요 시간은 약 {max(minutes, 1):.0f}분입니다. 창을 닫지 마세요.")
-            details = client.get_articles(items)
+            details = client.get_articles(items, include_comments=with_comments)
             client.save_json(details, out_dir / "articles.json")
             failed = sum(1 for d in details if "error" in d)
             if failed:
@@ -640,6 +699,7 @@ def main(argv: list[str] | None = None) -> None:
     p_search.add_argument("--out", default="search.json")
     p_search.add_argument("--with-detail", action="store_true", help="검색된 글의 본문도 모두 가져옵니다")
     p_search.add_argument("--detail-out", default="articles.json")
+    p_search.add_argument("--no-comments", action="store_true", help="본문만 저장하고 댓글은 가져오지 않습니다")
     p_search.set_defaults(func=_cmd_search)
 
     p_article = sub.add_parser("article", help="게시글 하나의 본문을 가져옵니다")
@@ -649,6 +709,7 @@ def main(argv: list[str] | None = None) -> None:
     p_article.add_argument("--from-search", help="search 명령이 저장한 JSON 파일")
     p_article.add_argument("--index", type=int, help="--from-search 파일 안에서 몇 번째 글인지 (0부터)")
     p_article.add_argument("--out", help="저장할 파일. 생략하면 화면에 출력합니다")
+    p_article.add_argument("--no-comments", action="store_true", help="댓글은 가져오지 않습니다")
     p_article.set_defaults(func=_cmd_article)
 
     p_menu = sub.add_parser("menu", help="질문에 답하면서 진행하는 대화형 모드 (실행하기.bat이 이 모드를 엽니다)")
